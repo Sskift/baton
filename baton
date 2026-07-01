@@ -3,6 +3,9 @@
 
 Usage:
     baton init                  Initialize .shared-session/ in current directory
+    baton switch                Auto-detect current tool, export + handoff to the other
+    baton switch claude         Switch to Claude (export from Codex, handoff to Claude)
+    baton switch codex          Switch to Codex (export from Claude, handoff to Codex)
     baton export --from claude  Export current Claude session to shared transcript
     baton export --from codex   Export current Codex session to shared transcript
     baton handoff --to claude   Generate a Claude-resumable session from transcript
@@ -145,6 +148,116 @@ def _do_handoff(cwd: Path, target: str, messages: list):
         sys.exit(1)
 
 
+def cmd_switch(args):
+    """One-command switch: export from current tool, handoff to the other."""
+    cwd = Path.cwd()
+
+    # Auto-init if needed
+    if not is_initialized(cwd):
+        print("No shared session found. Initializing...")
+        sd = init_shared_dir(cwd)
+        from src.state import write_state
+        from datetime import datetime, timezone
+        write_state(cwd, {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "last_active": datetime.now(timezone.utc).isoformat(),
+            "last_source": "none",
+            "message_count": 0,
+        })
+        print(f"✓ Initialized at {sd}\n")
+
+    # Determine source and target
+    target = getattr(args, "target", None)  # "claude" or "codex" if specified
+
+    if target:
+        # User said "switch to X", so source is the other one
+        source = "codex" if target == "claude" else "claude"
+    else:
+        # Auto-detect: use state.last_source as the one we're switching FROM
+        state = read_state(cwd)
+        last = state.get("last_source", "none")
+        if last in ("claude", "codex"):
+            source = last
+            target = "codex" if source == "claude" else "claude"
+        else:
+            # No state — try to guess by recent session activity
+            source = _detect_recent_tool(cwd)
+            target = "codex" if source == "claude" else "claude"
+            if source is None:
+                print("Can't detect which tool to switch from.")
+                print("Use: baton switch claude   (to switch TO Claude)")
+                print("  or: baton switch codex    (to switch TO Codex)")
+                sys.exit(1)
+
+    print(f"🔄 Switching: {source} → {target}")
+    print(f"   Exporting from {source}...")
+
+    # Export
+    try:
+        if source == "claude":
+            messages, sid = export_from_claude(cwd)
+        else:
+            messages, sid = export_from_codex(cwd)
+    except SystemExit as e:
+        print(f"✗ {e}")
+        sys.exit(1)
+
+    if not messages:
+        print(f"✗ No messages found in {source} session.")
+        print(f"  Make sure you've used {source} in this directory.")
+        sys.exit(1)
+
+    # Write transcript
+    tp = transcript_path(cwd)
+    if tp.exists():
+        tp.unlink()
+    append_messages(cwd, messages)
+
+    state = update_state(
+        cwd, source,
+        claude_session_id=sid if source == "claude" else None,
+        codex_session_id=sid if source == "codex" else None,
+    )
+
+    print(f"   ✓ {len(messages)} messages synced to transcript")
+
+    # Handoff
+    print(f"   Generating {target} session...")
+    if target == "claude":
+        path = generate_claude_session(cwd, messages, sid)
+    else:
+        path = generate_codex_session(cwd, messages, sid)
+
+    print(f"   ✓ Session created: {path.name}")
+    print()
+    print(f"🏁 Done! To continue in {target}:")
+    print(f"   cd {cwd}")
+    if target == "claude":
+        print(f"   claude --continue   (select the baton-* session)")
+    else:
+        print(f"   codex --resume       (select the [baton] session)")
+
+
+def _detect_recent_tool(cwd: Path) -> str | None:
+    """Guess which tool was used most recently in this directory."""
+    from src.claude_adapter import claude_project_dir, find_recent_session
+    from src.codex_adapter import find_recent_codex_session
+
+    claude_time = 0
+    cp = find_recent_session(cwd)
+    if cp and cp.is_file():
+        claude_time = cp.stat().st_mtime
+
+    codex_time = 0
+    cx = find_recent_codex_session(cwd)
+    if cx and cx.is_file():
+        codex_time = cx.stat().st_mtime
+
+    if claude_time == 0 and codex_time == 0:
+        return None
+    return "claude" if claude_time >= codex_time else "codex"
+
+
 def cmd_status(args):
     cwd = Path.cwd()
     print(format_status(cwd))
@@ -180,6 +293,18 @@ def main():
     p_init = subparsers.add_parser("init", help="Initialize shared session in current directory")
     p_init.add_argument("--force", "-f", action="store_true", help="Reinitialize (clears transcript)")
     p_init.set_defaults(func=cmd_init)
+
+    # switch — the one-command shortcut
+    p_switch = subparsers.add_parser(
+        "switch", aliases=["sw", "go"],
+        help="One-command switch: export + handoff (auto-detects direction)",
+    )
+    p_switch.add_argument(
+        "target", nargs="?", default=None,
+        choices=["claude", "codex"],
+        help="Target tool to switch TO (default: auto-detect)",
+    )
+    p_switch.set_defaults(func=cmd_switch)
 
     # export
     p_export = subparsers.add_parser("export", help="Export session to shared transcript")

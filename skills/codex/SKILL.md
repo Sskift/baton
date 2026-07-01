@@ -1,61 +1,44 @@
 ---
 name: baton
-description: "Share and relay sessions between Codex and Claude Code. Use when the user wants to switch between Codex and Claude while continuing the same conversation in the same directory. Triggers on keywords: baton, shared session, relay, handoff, switch to claude, switch to codex, 接力, 切换."
+description: "Share and relay sessions between Codex and Claude Code. Use when the user wants to switch between Codex and Claude while continuing the same conversation. Triggers: baton, switch, relay, handoff, shared session, 接力, 切换."
 ---
 
-# Baton — Shared Session Relay
+# Baton — 一键切换
 
-Baton lets you hand off a conversation between Codex and Claude Code in the same working directory.
+一条命令在 Codex 和 Claude Code 之间接力对话。
 
-## Quick Start
-
-1. **Initialize** in your project directory:
-   ```bash
-   baton init
-   ```
-
-2. **Work** in Codex as usual.
-
-3. **When ready to hand off to Claude**:
-   ```bash
-   baton export --from codex --handoff
-   ```
-   This exports the current conversation to `.shared-session/` and generates a Claude session.
-
-4. **Switch to Claude**, `cd` to the same directory, and run `claude --continue` to resume the `baton-*` session.
-
-5. **To hand off back to Codex**:
-   ```bash
-   baton export --from claude --handoff
-   ```
-
-## Commands
-
-| Command | What it does |
-|---------|-------------|
-| `baton init` | Create `.shared-session/` anchor in current directory |
-| `baton export --from codex` | Export current Codex session to shared transcript |
-| `baton export --from claude` | Export current Claude session to shared transcript |
-| `baton handoff --to claude` | Generate a Claude-resumable session from transcript |
-| `baton handoff --to codex` | Generate a Codex-resumable session from transcript |
-| `baton status` | Show shared session info |
-| `baton log --tail 10` | View recent messages |
-
-## How It Works
-
-- `.shared-session/transcript.jsonl` is the single source of truth
-- `export` reads Codex's rollout jsonl + state DB and converts to unified format
-- `handoff` creates a session file Claude can resume
-- No real-time sync — point-in-time snapshots when you run `export`
-
-## Installation
+## 用法
 
 ```bash
-# Ensure baton is in your PATH
-export PATH="/path/to/baton:$PATH"
+# 切到 Claude（从 Codex 导出当前对话）
+baton switch claude
+
+# 切回 Codex
+baton switch codex
+
+# 自动检测方向
+baton go
 ```
 
-## Tips
+## 例子
 
-- `baton export --from codex --handoff` does export + handoff in one step
-- Generated sessions are named `baton-*` for easy identification
+```bash
+# 在 Codex 里工作了一阵
+# 想切到 Claude 试试
+baton switch claude
+# → 🔄 Switching: codex → claude
+# → ✓ 12 messages synced
+# → 🏁 claude --continue
+
+# 启动 Claude，选 baton-* session，继续
+# 聊够了切回来
+baton switch codex
+codex --resume
+```
+
+## 其他命令
+
+| 命令 | 说明 |
+|------|------|
+| `baton status` | 查看共享 session 状态 |
+| `baton log --tail 10` | 看最近 10 条对话 |
