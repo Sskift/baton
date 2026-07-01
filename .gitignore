@@ -1,0 +1,4 @@
+*.pyc
+__pycache__/
+.shared-session/
+.DS_Store

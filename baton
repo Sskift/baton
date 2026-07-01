@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""baton — Claude Code ↔ Codex shared session relay.
+
+Usage:
+    baton init                  Initialize .shared-session/ in current directory
+    baton export --from claude  Export current Claude session to shared transcript
+    baton export --from codex   Export current Codex session to shared transcript
+    baton handoff --to claude   Generate a Claude-resumable session from transcript
+    baton handoff --to codex    Generate a Codex-resumable session from transcript
+    baton status                Show shared session status
+    baton log [--tail N]        Show recent messages from transcript
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+# Allow running from the repo without install
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from src.transcript import (
+    init_shared_dir, is_initialized, require_initialized,
+    append_messages, read_messages, tail_messages,
+    message_count, transcript_path,
+)
+from src.state import read_state, update_state, format_status
+from src.claude_adapter import (
+    export_from_claude, generate_claude_session,
+)
+from src.codex_adapter import (
+    export_from_codex, generate_codex_session,
+)
+
+
+def cmd_init(args):
+    cwd = Path.cwd()
+    if is_initialized(cwd) and not args.force:
+        print(f"Shared session already exists in {cwd}/.shared-session/")
+        print("Use --force to reinitialize (clears existing transcript).")
+        return
+
+    sd = init_shared_dir(cwd)
+    if args.force:
+        # Clear existing transcript
+        tp = sd / "transcript.jsonl"
+        if tp.exists():
+            tp.unlink()
+            tp.touch()
+
+    from src.state import write_state
+    from datetime import datetime, timezone
+    write_state(cwd, {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "last_active": datetime.now(timezone.utc).isoformat(),
+        "last_source": "none",
+        "message_count": 0,
+    })
+
+    print(f"✓ Initialized shared session at {sd}")
+    print(f"  Start working, then run 'baton export --from <claude|codex>'")
+    print(f"  to sync your conversation here.")
+
+
+def cmd_export(args):
+    cwd = Path.cwd()
+    require_initialized(cwd)
+
+    source = args.from_tool
+    session_id = args.session_id
+
+    if source == "claude":
+        messages, sid = export_from_claude(cwd, session_id)
+    elif source == "codex":
+        messages, sid = export_from_codex(cwd, session_id)
+    else:
+        print(f"Unknown source: {source}", file=sys.stderr)
+        sys.exit(1)
+
+    if not messages:
+        print(f"No messages found in {source} session.")
+        return
+
+    # Clear existing transcript and write fresh
+    tp = transcript_path(cwd)
+    if tp.exists():
+        tp.unlink()
+
+    append_messages(cwd, messages)
+
+    # Update state
+    state = update_state(
+        cwd, source,
+        claude_session_id=sid if source == "claude" else None,
+        codex_session_id=sid if source == "codex" else None,
+    )
+
+    print(f"✓ Exported {len(messages)} messages from {source}")
+    print(f"  Session ID: {sid}")
+    print(f"  Transcript: {tp}")
+
+    if args.handoff:
+        target = "codex" if source == "claude" else "claude"
+        _do_handoff(cwd, target, messages)
+
+
+def cmd_handoff(args):
+    cwd = Path.cwd()
+    require_initialized(cwd)
+
+    target = args.to_tool
+    messages = read_messages(cwd)
+
+    if not messages:
+        print("Transcript is empty. Run 'baton export' first.")
+        return
+
+    _do_handoff(cwd, target, messages)
+
+
+def _do_handoff(cwd: Path, target: str, messages: list):
+    state = read_state(cwd)
+
+    if target == "claude":
+        source_sid = state.get("codex_session_id", "")
+        path = generate_claude_session(cwd, messages, source_sid)
+        print(f"✓ Generated Claude session at:")
+        print(f"  {path}")
+        print(f"\nTo continue:")
+        print(f"  cd {cwd}")
+        print(f"  claude --continue")
+        print(f"  (then select the 'baton-*' session, or use /resume)")
+
+    elif target == "codex":
+        source_sid = state.get("claude_session_id", "")
+        path = generate_codex_session(cwd, messages, source_sid)
+        print(f"✓ Generated Codex session at:")
+        print(f"  {path}")
+        print(f"\nTo continue:")
+        print(f"  cd {cwd}")
+        print(f"  codex --resume")
+        print(f"  (then select the '[baton]' session)")
+
+    else:
+        print(f"Unknown target: {target}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_status(args):
+    cwd = Path.cwd()
+    print(format_status(cwd))
+
+
+def cmd_log(args):
+    cwd = Path.cwd()
+    require_initialized(cwd)
+
+    n = args.tail
+    messages = tail_messages(cwd, n) if n else read_messages(cwd)
+
+    if not messages:
+        print("(empty transcript)")
+        return
+
+    for msg in messages:
+        role_label = {"user": "👤", "assistant": "🤖", "system": "⚙️"}.get(msg.role, "❓")
+        source_label = f"[{msg.source}]" if msg.source else ""
+        content_preview = msg.content[:100].replace("\n", " ")
+        tc_info = f" (+{len(msg.tool_calls)} tool calls)" if msg.tool_calls else ""
+        print(f"{role_label} {source_label} {content_preview}{tc_info}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="baton",
+        description="Claude Code ↔ Codex shared session relay",
+    )
+    subparsers = parser.add_subparsers(dest="command", help="Commands")
+
+    # init
+    p_init = subparsers.add_parser("init", help="Initialize shared session in current directory")
+    p_init.add_argument("--force", "-f", action="store_true", help="Reinitialize (clears transcript)")
+    p_init.set_defaults(func=cmd_init)
+
+    # export
+    p_export = subparsers.add_parser("export", help="Export session to shared transcript")
+    p_export.add_argument(
+        "--from", dest="from_tool", required=True,
+        choices=["claude", "codex"], help="Source tool",
+    )
+    p_export.add_argument("--session-id", "-s", help="Specific session ID to export")
+    p_export.add_argument(
+        "--handoff", action="store_true",
+        help="Also generate handoff for the other tool",
+    )
+    p_export.set_defaults(func=cmd_export)
+
+    # handoff
+    p_handoff = subparsers.add_parser("handoff", help="Generate resumable session for target tool")
+    p_handoff.add_argument(
+        "--to", dest="to_tool", required=True,
+        choices=["claude", "codex"], help="Target tool",
+    )
+    p_handoff.set_defaults(func=cmd_handoff)
+
+    # status
+    p_status = subparsers.add_parser("status", help="Show shared session status")
+    p_status.set_defaults(func=cmd_status)
+
+    # log
+    p_log = subparsers.add_parser("log", help="View transcript messages")
+    p_log.add_argument("--tail", "-n", type=int, default=20, help="Show last N messages (default: 20)")
+    p_log.set_defaults(func=cmd_log)
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
