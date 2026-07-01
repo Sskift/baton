@@ -203,11 +203,11 @@ def generate_claude_session(
     cwd: Path,
     messages: list[Message],
     source_session_id: Optional[str] = None,
-) -> Path:
+) -> tuple[Path, str]:
     """Generate a Claude Code-compatible jsonl session file from unified messages.
 
     Writes to ~/.claude/projects/<encoded-cwd>/baton-<timestamp>.jsonl
-    Returns the path to the generated file.
+    Returns (path, session_id).
     """
     import uuid
     import time
@@ -319,4 +319,4 @@ def generate_claude_session(
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
-    return output_path
+    return output_path, new_session_id

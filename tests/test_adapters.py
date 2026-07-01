@@ -101,7 +101,7 @@ class TestClaudeAdapter:
             cwd = Path(td) / "test-project"
             cwd.mkdir()
 
-            generated = generate_claude_session(cwd, messages, orig_id)
+            generated, _ = generate_claude_session(cwd, messages, orig_id)
             assert generated.is_file()
 
             # Parse the generated file
@@ -161,7 +161,7 @@ class TestCodexAdapter:
             cwd = Path(td) / "test-project"
             cwd.mkdir()
 
-            generated = generate_codex_session(cwd, messages, orig_id)
+            generated, _ = generate_codex_session(cwd, messages, orig_id)
             assert generated.is_file()
 
             # Parse the generated file
@@ -188,7 +188,7 @@ class TestEndToEnd:
             append_messages(cwd, claude_msgs)
 
             # Generate Codex session
-            codex_path = generate_codex_session(cwd, claude_msgs, claude_id)
+            codex_path, _ = generate_codex_session(cwd, claude_msgs, claude_id)
             assert codex_path.is_file()
 
             # Parse generated Codex session
@@ -209,7 +209,7 @@ class TestEndToEnd:
             init_shared_dir(cwd)
             append_messages(cwd, codex_msgs)
 
-            claude_path = generate_claude_session(cwd, codex_msgs, codex_id)
+            claude_path, _ = generate_claude_session(cwd, codex_msgs, codex_id)
             assert claude_path.is_file()
 
             claude_msgs, claude_id = parse_claude_session(claude_path)

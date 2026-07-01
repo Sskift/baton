@@ -1,62 +1,67 @@
 # Baton 🏃
 
-**Claude Code ↔ Codex 共享 Session 接力工具**
+**一条命令，在 Claude Code 和 Codex 之间接力对话。**
 
-在同一个目录下，用 Claude Code 聊到一半，一条命令切到 Codex 继续，上下文不丢失。
+在同一个目录下，`baton codex` 直接启动 Codex 并加载共享 session，`baton claude` 直接启动 Claude。不用翻 session 列表，不会看到其他项目的 session。
 
-## 就一条命令
-
-```bash
-cd ~/myproject
-
-# 想切到 Codex？
-baton switch codex
-
-# 想切回 Claude？
-baton switch claude
-
-# 懒得打？自动检测方向
-baton switch
-# 或更短: baton go
-```
-
-就这样。自动初始化、自动导出、自动生成对方的 session。
-
-## 完整流程
+## 就两条命令
 
 ```bash
 cd ~/myproject
 
-# 用 Claude Code 干活
-claude
-# ...聊了半天...
+# 用 Codex 干活
+baton codex
 
-# 一条命令切到 Codex
-baton switch codex
-# → 🔄 Switching: claude → codex
-# → ✓ 8 messages synced to transcript
-# → ✓ Session created: rollout-...-baton-xxx.jsonl
-# → 🏁 Done! codex --resume
+# 想切到 Claude？
+baton claude
 
-# 启动 Codex 继续
-codex --resume
-# 选 [baton] 那个 session，上下文全在
-
-# 聊够了，切回 Claude
-baton switch claude
-claude --continue
+# 想切回来？
+baton codex
 ```
 
-## 命令速查
+就这样。Baton 自动处理：
+- 第一次自动初始化 `.shared-session/`
+- 检测到对方工具有新内容时自动同步
+- 直接打开对应的 session，不弹选择器
+
+## 它怎么知道要同步？
+
+Baton 记录上次用的哪个工具。如果你在 Claude 里聊了半天，跑 `baton codex` 时它会自动从 Claude 导出最新对话，生成 Codex session 然后启动。反过来也一样。
+
+如果你只是想直接 resume 上次的 baton session（不重新导入），用 `resume`：
+
+```bash
+baton codex resume    # 直接 resume，不检查对方工具
+baton claude resume
+```
+
+## 其他命令
 
 | 命令 | 说明 |
 |------|------|
-| `baton switch` / `baton go` | 自动检测，一键切换 |
-| `baton switch claude` | 切到 Claude（从 Codex 导出） |
-| `baton switch codex` | 切到 Codex（从 Claude 导出） |
-| `baton status` | 查看状态 |
-| `baton log` | 看最近对话 |
-| `baton init` | 手动初始化（通常不需要，switch 会自动做） |
+| `baton status` | 查看共享 session 状态 |
+| `baton log` | 看最近 20 条对话 |
+| `baton log --tail 5` | 看最近 5 条 |
+| `baton init` | 手动初始化（通常不需要） |
+
+## 例子
+
+```bash
+# 新项目，直接开始
+cd ~/myapp
+baton claude
+# → Claude 启动，新 session
+
+# 在 Claude 里聊了半天，想切 Codex 试试
+# 退出 Claude，然后：
+baton codex
+# → 自动从 Claude 导出最新对话 → 生成 Codex session → 启动 Codex
+# → Codex 里能看到和 Claude 聊的所有内容
+
+# Codex 里又聊了一阵，切回 Claude
+baton claude
+# → 自动从 Codex 导出 → 生成 Claude session → 启动 Claude
+```
 
 ## 安装
 
@@ -72,13 +77,14 @@ export PATH="/path/to/baton:$PATH"
 项目目录/
 └── .shared-session/
     ├── transcript.jsonl   ← 统一格式对话历史
-    └── state.json         ← 上次用的哪个工具
+    └── state.json         ← 上次用的工具、baton session ID
 ```
 
-`baton switch` 做了三件事：
-1. 从当前工具的 session 文件导出对话
-2. 写入 `.shared-session/transcript.jsonl`
-3. 生成目标工具能直接 `/resume` 的 session 文件
+每次 `baton codex` / `baton claude`：
+1. 检查上次活跃工具是不是"对方"
+2. 如果是，从对方导出最新对话到 transcript
+3. 生成目标工具的 session 文件
+4. 用 `os.execvp` 直接启动目标工具，替换 baton 进程
 
 ## 测试
 

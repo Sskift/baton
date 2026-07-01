@@ -221,11 +221,11 @@ def generate_codex_session(
     cwd: Path,
     messages: list[Message],
     source_session_id: Optional[str] = None,
-) -> Path:
+) -> tuple[Path, str]:
     """Generate a Codex-compatible rollout jsonl from unified messages.
 
     Writes to ~/.codex/sessions/YYYY/MM/DD/rollout-baton-*.jsonl
-    Returns the path to the generated file.
+    Returns (path, session_id).
     """
     import time
 
@@ -341,7 +341,7 @@ def generate_codex_session(
     except Exception:
         pass  # Non-fatal: session file still works without DB registration
 
-    return output_path
+    return output_path, new_session_id
 
 
 def _register_codex_thread(
