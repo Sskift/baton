@@ -320,3 +320,61 @@ def generate_claude_session(
         f.write("\n".join(lines) + "\n")
 
     return output_path, new_session_id
+
+
+def list_claude_sessions(cwd: Path) -> list[dict]:
+    """List all Claude sessions for a working directory.
+
+    Returns list of dicts with: id, title, updated_at, is_baton, message_count.
+    """
+    proj_dir = claude_project_dir(cwd)
+    if not proj_dir.is_dir():
+        return []
+
+    sessions = []
+    for jsonl_path in sorted(proj_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+        session_id = jsonl_path.stem
+        is_baton = session_id.startswith("baton-")
+        updated_at = datetime.fromtimestamp(jsonl_path.stat().st_mtime, tz=timezone.utc)
+
+        # Try to extract a title and count messages
+        title = ""
+        msg_count = 0
+        try:
+            with open(jsonl_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                        t = obj.get("type", "")
+                        if t == "ai-title":
+                            title = obj.get("title", "")
+                        elif t in ("user", "assistant"):
+                            msg_count += 1
+                            if not title and t == "user":
+                                msg = obj.get("message", {})
+                                content = msg.get("content", "")
+                                if isinstance(content, str):
+                                    title = content[:60]
+                                elif isinstance(content, list):
+                                    for block in content:
+                                        if isinstance(block, dict) and block.get("type") == "text":
+                                            title = block.get("text", "")[:60]
+                                            break
+                    except json.JSONDecodeError:
+                        continue
+        except (IOError, OSError):
+            pass
+
+        if not title:
+            title = session_id
+
+        sessions.append({
+            "id": session_id,
+            "title": title,
+            "updated_at": updated_at,
+            "is_baton": is_baton,
+            "message_count": msg_count,
+            "path": str(jsonl_path),
+        })
+
+    return sessions

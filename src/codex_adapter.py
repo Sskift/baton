@@ -344,6 +344,102 @@ def generate_codex_session(
     return output_path, new_session_id
 
 
+def list_codex_sessions(cwd: Path) -> list[dict]:
+    """List all Codex sessions for a working directory.
+
+    Returns list of dicts with: id, title, updated_at, is_baton, message_count.
+    """
+    import sqlite3
+
+    cwd_str = str(cwd.resolve())
+    sessions = []
+
+    # Try state_5.sqlite first (richest metadata)
+    if CODEX_STATE_DB.is_file():
+        try:
+            conn = sqlite3.connect(str(CODEX_STATE_DB))
+            rows = conn.execute("""
+                SELECT id, title, preview, updated_at, first_user_message, rollout_path
+                FROM threads
+                WHERE cwd = ? AND archived = 0
+                ORDER BY updated_at DESC
+                LIMIT 50
+            """, (cwd_str,)).fetchall()
+            conn.close()
+
+            for row in rows:
+                sid, title, preview, updated_at, first_msg, rollout = row
+                is_baton = sid.startswith("baton-") or (rollout and "baton-" in rollout)
+                display_title = title or first_msg or preview or sid
+                if display_title and len(display_title) > 80:
+                    display_title = display_title[:77] + "..."
+
+                sessions.append({
+                    "id": sid,
+                    "title": display_title,
+                    "updated_at": updated_at,
+                    "is_baton": is_baton,
+                    "message_count": 0,  # would need to parse rollout
+                    "path": rollout or "",
+                })
+
+            if sessions:
+                return sessions
+        except Exception:
+            pass  # Fall through to file scanning
+
+    # Fallback: scan rollout files for matching cwd
+    for year_dir in sorted(CODEX_SESSIONS_DIR.iterdir(), reverse=True):
+        if not year_dir.is_dir() or not year_dir.name.isdigit():
+            continue
+        for month_dir in sorted(year_dir.iterdir(), reverse=True):
+            if not month_dir.is_dir():
+                continue
+            for day_dir in sorted(month_dir.iterdir(), reverse=True):
+                if not day_dir.is_dir():
+                    continue
+                for f in sorted(day_dir.glob("rollout-*.jsonl"), reverse=True):
+                    try:
+                        with open(f, "r", encoding="utf-8") as fh:
+                            first_line = fh.readline()
+                            if not first_line:
+                                continue
+                            meta = json.loads(first_line)
+                            meta_cwd = meta.get("payload", {}).get("cwd", "")
+                            if meta_cwd != cwd_str:
+                                continue
+
+                            sid = meta.get("payload", {}).get("session_id", f.stem)
+                            is_baton = "baton-" in f.name
+                            updated_at = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc)
+
+                            # Count messages
+                            msg_count = 0
+                            fh.seek(0)
+                            for line in fh:
+                                try:
+                                    obj = json.loads(line)
+                                    if obj.get("type") == "response_item":
+                                        p = obj.get("payload", {})
+                                        if p.get("type") == "message" and p.get("role") in ("user", "assistant"):
+                                            msg_count += 1
+                                except json.JSONDecodeError:
+                                    continue
+
+                            sessions.append({
+                                "id": sid,
+                                "title": f"Session {sid[:12]}...",
+                                "updated_at": updated_at,
+                                "is_baton": is_baton,
+                                "message_count": msg_count,
+                                "path": str(f),
+                            })
+                    except (json.JSONDecodeError, IOError):
+                        continue
+
+    return sessions
+
+
 def _register_codex_thread(
     rollout_path: Path,
     session_id: str,

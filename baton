@@ -2,14 +2,16 @@
 """baton — Claude Code ↔ Codex shared session relay.
 
 Usage:
-    baton codex              Launch Codex with this directory's shared session
-    baton claude             Launch Claude with this directory's shared session
+    baton codex              Launch Codex (auto-sync + resume baton session)
+    baton codex resume       Pick from all Codex sessions in this directory
+    baton claude             Launch Claude (auto-sync + resume baton session)
+    baton claude resume      Pick from all Claude sessions in this directory
+    baton sessions           List all sessions in this directory (both tools)
     baton status             Show shared session status
     baton log [--tail N]     View recent messages
 
-  Low-level (usually not needed):
+  Low-level:
     baton init               Initialize .shared-session/ manually
-    baton switch             Auto-detect and switch
     baton export --from X    Export from tool X
     baton handoff --to X     Generate session for tool X
 """
@@ -17,6 +19,7 @@ Usage:
 import argparse
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Allow running from the repo without install
@@ -29,10 +32,12 @@ from src.transcript import (
 )
 from src.state import read_state, write_state, update_state, format_status
 from src.claude_adapter import (
-    export_from_claude, generate_claude_session, find_recent_session,
+    export_from_claude, generate_claude_session,
+    find_recent_session, list_claude_sessions,
 )
 from src.codex_adapter import (
-    export_from_codex, generate_codex_session, find_recent_codex_session,
+    export_from_codex, generate_codex_session,
+    find_recent_codex_session, list_codex_sessions,
 )
 
 
@@ -43,7 +48,6 @@ def _ensure_init(cwd: Path) -> bool:
     if is_initialized(cwd):
         return False
     sd = init_shared_dir(cwd)
-    from datetime import datetime, timezone
     write_state(cwd, {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "last_active": datetime.now(timezone.utc).isoformat(),
@@ -54,7 +58,6 @@ def _ensure_init(cwd: Path) -> bool:
 
 
 def _save_baton_session_id(cwd: Path, tool: str, session_id: str):
-    """Save the baton-managed session ID for a tool."""
     state = read_state(cwd)
     state[f"baton_{tool}_session"] = session_id
     write_state(cwd, state)
@@ -67,27 +70,109 @@ def _get_baton_session_id(cwd: Path, tool: str) -> str | None:
 def _launch(tool: str, session_id: str, cwd: Path):
     """Replace current process with the target tool resuming a session."""
     if tool == "codex":
-        # codex resume <session_id> -C <cwd>
         args = ["codex", "resume", session_id, "-C", str(cwd)]
     else:
-        # claude --resume <session_id>
         args = ["claude", "--resume", session_id]
 
-    print(f"🚀 Launching {tool}...")
+    print(f"🚀 Launching {tool} (session: {session_id})...")
     sys.stdout.flush()
     os.execvp(args[0], args)
 
 
+def _launch_fresh(tool: str, cwd: Path):
+    print(f"🚀 Launching {tool} (new session)...")
+    sys.stdout.flush()
+    if tool == "codex":
+        os.execvp("codex", ["codex", "-C", str(cwd)])
+    else:
+        os.execvp("claude", ["claude"])
+
+
+def _fmt_time(dt) -> str:
+    """Format a datetime/timestamp for display."""
+    if dt is None:
+        return "?"
+    if isinstance(dt, (int, float)):
+        # Unix timestamp
+        if dt > 1e12:
+            dt = dt / 1000  # milliseconds
+        dt = datetime.fromtimestamp(dt, tz=timezone.utc)
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            return str(dt)[:16]
+    if not hasattr(dt, "tzinfo"):
+        return str(dt)[:16]
+    now = datetime.now(timezone.utc) if dt.tzinfo else datetime.now()
+    delta = now - dt
+    if delta.days > 0:
+        return f"{delta.days}d ago"
+    hours = delta.seconds // 3600
+    if hours > 0:
+        return f"{hours}h ago"
+    minutes = delta.seconds // 60
+    if minutes > 0:
+        return f"{minutes}m ago"
+    return "just now"
+
+
+# ── session picker ──────────────────────────────────────────────────
+
+def _show_picker(tool: str, sessions: list[dict], cwd: Path) -> str | None:
+    """Display an interactive session picker. Returns selected session ID or None."""
+    if not sessions:
+        print(f"No {tool} sessions found for this directory.")
+        return None
+
+    baton_sid = _get_baton_session_id(cwd, tool)
+
+    print(f"\n📋 {tool.capitalize()} sessions in {cwd}:")
+    print(f"{'#':>3}  {'Title':<50}  {'Msgs':>5}  {'Age':<10}  {'':6}")
+    print("─" * 85)
+
+    for i, s in enumerate(sessions, 1):
+        title = s["title"][:48]
+        msgs = s.get("message_count", 0) or "?"
+        age = _fmt_time(s["updated_at"])
+        marker = ""
+        if s.get("is_baton"):
+            marker += "🏃"
+        if baton_sid and s["id"] == baton_sid:
+            marker += " ⭐"
+        print(f"{i:3}  {title:<50}  {str(msgs):>5}  {age:<10}  {marker}")
+
+    print()
+    while True:
+        try:
+            choice = input(f"Select session (1-{len(sessions)}, Enter=new, q=quit): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+
+        if choice == "" or choice.lower() == "q":
+            return None
+
+        try:
+            idx = int(choice) - 1
+            if 0 <= idx < len(sessions):
+                return sessions[idx]["id"]
+        except ValueError:
+            # Maybe user typed a session ID directly
+            for s in sessions:
+                if s["id"] == choice or s["id"].startswith(choice):
+                    return s["id"]
+
+        print(f"  Invalid choice. Enter 1-{len(sessions)} or a session ID.")
+
+
 # ── core: launch with shared session ─────────────────────────────────
 
-def _launch_with_shared_session(target: str, resume_only: bool = False):
-    """Launch target tool with the directory's shared session.
+def _launch_with_shared_session(target: str, pick: bool = False):
+    """Launch target tool.
 
-    Logic:
-    1. Auto-init if needed
-    2. If the OTHER tool has newer content (last_source == other), re-export
-    3. Generate/refresh target tool's session
-    4. Launch
+    If pick=True, show the session picker instead of auto-resuming.
+    Otherwise: auto-sync from other tool if needed, then resume baton session.
     """
     cwd = Path.cwd()
     other = "codex" if target == "claude" else "claude"
@@ -96,33 +181,47 @@ def _launch_with_shared_session(target: str, resume_only: bool = False):
     state = read_state(cwd)
     last_source = state.get("last_source", "none")
 
-    # Decide whether we need to import from the other tool
-    need_import = (not resume_only) and (
-        newly_inited
-        or last_source == other  # other tool has newer content
-        or not _get_baton_session_id(cwd, target)
-    )
+    # ── Picker mode: show all sessions, let user choose ──
+    if pick:
+        if target == "claude":
+            sessions = list_claude_sessions(cwd)
+        else:
+            sessions = list_codex_sessions(cwd)
+
+        chosen = _show_picker(target, sessions, cwd)
+        if chosen is None:
+            # User wants a fresh session
+            _launch_fresh(target, cwd)
+            return
+
+        # Save as the baton session and launch
+        _save_baton_session_id(cwd, target, chosen)
+        _launch(target, chosen, cwd)
+        return
+
+    # ── Auto mode: smart sync + resume baton session ──
+
+    # Decide if we need to import from the other tool
+    baton_sid = _get_baton_session_id(cwd, target)
+    need_import = newly_inited or last_source == other or not baton_sid
 
     if need_import:
         messages = []
         source_sid = ""
 
         if not newly_inited and last_source == other:
-            # Export from the other tool — it has newer content
             try:
                 if other == "claude":
                     messages, source_sid = export_from_claude(cwd)
                 else:
                     messages, source_sid = export_from_codex(cwd)
             except SystemExit:
-                messages = []  # Fall through to transcript
+                messages = []
 
         if not messages:
-            # Try reading existing transcript
             messages = read_messages(cwd)
 
         if messages:
-            # Write/refresh transcript
             if last_source == other and source_sid:
                 tp = transcript_path(cwd)
                 if tp.exists():
@@ -133,40 +232,32 @@ def _launch_with_shared_session(target: str, resume_only: bool = False):
                     codex_session_id=source_sid if other == "codex" else None,
                 )
 
-            # Generate session for target tool
-            print(f"🔄 Preparing {target} session...")
+            print(f"🔄 Syncing {len(messages)} messages → {target}...")
             if target == "claude":
-                path, session_id = generate_claude_session(cwd, messages, state.get(f"baton_{other}_session", ""))
+                _, session_id = generate_claude_session(cwd, messages, state.get(f"baton_{other}_session", ""))
             else:
-                path, session_id = generate_codex_session(cwd, messages, state.get(f"baton_{other}_session", ""))
+                _, session_id = generate_codex_session(cwd, messages, state.get(f"baton_{other}_session", ""))
 
             _save_baton_session_id(cwd, target, session_id)
-            print(f"   ✓ {len(messages)} messages loaded → {target} session")
+            _launch(target, session_id, cwd)
         else:
-            # No content — create a fresh session for target
+            # No content at all — fresh start
             if newly_inited:
-                print(f"✓ Fresh shared session ready.")
-                print(f"   Starting {target} for a new conversation...")
-                # For fresh start, just launch without resume
+                print("✓ Fresh shared session ready.")
                 _launch_fresh(target, cwd)
-                return
             else:
-                # Transcript is empty but not newly inited
+                # Transcript empty but not newly inited — try resume existing or fresh
                 existing = _get_baton_session_id(cwd, target)
                 if existing:
-                    session_id = existing
+                    _launch(target, existing, cwd)
                 else:
-                    # Generate empty session
-                    if target == "claude":
-                        _, session_id = generate_claude_session(cwd, [], "")
-                    else:
-                        _, session_id = generate_codex_session(cwd, [], "")
-                    _save_baton_session_id(cwd, target, session_id)
+                    _launch_fresh(target, cwd)
     else:
-        # Just resume existing
+        # Just resume the baton session
         session_id = _get_baton_session_id(cwd, target)
-        if not session_id:
-            # No saved session — generate from transcript or create fresh
+        if session_id:
+            _launch(target, session_id, cwd)
+        else:
             messages = read_messages(cwd)
             if messages:
                 if target == "claude":
@@ -174,62 +265,75 @@ def _launch_with_shared_session(target: str, resume_only: bool = False):
                 else:
                     _, session_id = generate_codex_session(cwd, messages, "")
                 _save_baton_session_id(cwd, target, session_id)
+                _launch(target, session_id, cwd)
             else:
                 _launch_fresh(target, cwd)
-                return
-
-    # Launch!
-    _launch(target, session_id, cwd)
-
-
-def _launch_fresh(tool: str, cwd: Path):
-    """Launch tool without resuming any specific session."""
-    print(f"🚀 Launching {tool} (new session)...")
-    sys.stdout.flush()
-    if tool == "codex":
-        os.execvp("codex", ["codex", "-C", str(cwd)])
-    else:
-        os.execvp("claude", ["claude"])
 
 
 # ── CLI commands ─────────────────────────────────────────────────────
 
 def cmd_codex(args):
-    """baton codex — launch Codex with shared session."""
-    resume_only = getattr(args, "resume_only", False)
-    _launch_with_shared_session("codex", resume_only=resume_only)
+    pick = getattr(args, "pick_mode", False)
+    _launch_with_shared_session("codex", pick=pick)
 
 
 def cmd_claude(args):
-    """baton claude — launch Claude with shared session."""
-    resume_only = getattr(args, "resume_only", False)
-    _launch_with_shared_session("claude", resume_only=resume_only)
+    pick = getattr(args, "pick_mode", False)
+    _launch_with_shared_session("claude", pick=pick)
 
 
-def cmd_init(args):
+def cmd_sessions(args):
+    """List all sessions in this directory for both tools."""
     cwd = Path.cwd()
-    if is_initialized(cwd) and not args.force:
-        print(f"Shared session already exists in {cwd}/.shared-session/")
-        print("Use --force to reinitialize (clears existing transcript).")
-        return
 
-    sd = init_shared_dir(cwd)
-    if args.force:
-        tp = sd / "transcript.jsonl"
-        if tp.exists():
-            tp.unlink()
-            tp.touch()
+    print(f"\n📂 Sessions in {cwd}")
+    print("=" * 80)
 
-    from datetime import datetime, timezone
-    write_state(cwd, {
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "last_active": datetime.now(timezone.utc).isoformat(),
-        "last_source": "none",
-        "message_count": 0,
-    })
+    # Claude sessions
+    claude_sessions = list_claude_sessions(cwd)
+    baton_claude = _get_baton_session_id(cwd, "claude")
 
-    print(f"✓ Initialized shared session at {sd}")
-    print(f"  Use 'baton claude' or 'baton codex' to start working.")
+    print(f"\n🔵 Claude Code ({len(claude_sessions)} sessions):")
+    if claude_sessions:
+        print(f"  {'Title':<45} {'Msgs':>5} {'Age':<10} {'':6}")
+        print(f"  {'─' * 70}")
+        for s in claude_sessions[:15]:
+            title = s["title"][:43]
+            msgs = s.get("message_count", 0) or "?"
+            age = _fmt_time(s["updated_at"])
+            marker = "🏃" if s.get("is_baton") else "  "
+            if baton_claude and s["id"] == baton_claude:
+                marker += "⭐"
+            print(f"  {title:<45} {str(msgs):>5} {age:<10} {marker}")
+        if len(claude_sessions) > 15:
+            print(f"  ... and {len(claude_sessions) - 15} more")
+    else:
+        print("  (none)")
+
+    # Codex sessions
+    codex_sessions = list_codex_sessions(cwd)
+    baton_codex = _get_baton_session_id(cwd, "codex")
+
+    print(f"\n🟢 Codex ({len(codex_sessions)} sessions):")
+    if codex_sessions:
+        print(f"  {'Title':<45} {'Msgs':>5} {'Age':<10} {'':6}")
+        print(f"  {'─' * 70}")
+        for s in codex_sessions[:15]:
+            title = s["title"][:43]
+            msgs = s.get("message_count", 0) or "?"
+            age = _fmt_time(s["updated_at"])
+            marker = "🏃" if s.get("is_baton") else "  "
+            if baton_codex and s["id"] == baton_codex:
+                marker += "⭐"
+            print(f"  {title:<45} {str(msgs):>5} {age:<10} {marker}")
+        if len(codex_sessions) > 15:
+            print(f"  ... and {len(codex_sessions) - 15} more")
+    else:
+        print("  (none)")
+
+    print()
+    print("  🏃 = baton-created    ⭐ = current baton session")
+    print()
 
 
 def cmd_status(args):
@@ -263,39 +367,29 @@ def cmd_log(args):
         print(f"{role_label} {source_label} {content_preview}{tc_info}")
 
 
-def cmd_switch(args):
-    """Legacy: one-command switch (prints instructions for new flow)."""
+def cmd_init(args):
     cwd = Path.cwd()
-    target = getattr(args, "target", None)
+    if is_initialized(cwd) and not args.force:
+        print(f"Shared session already exists in {cwd}/.shared-session/")
+        print("Use --force to reinitialize (clears existing transcript).")
+        return
 
-    if target:
-        print(f"💡 Tip: use 'baton {target}' instead — it launches directly.")
-        print(f"   Running 'baton {target}' for you...\n")
-        _launch_with_shared_session(target)
-    else:
-        # Auto-detect
-        state = read_state(cwd) if is_initialized(cwd) else {}
-        last = state.get("last_source", "none")
-        if last == "claude":
-            target = "codex"
-        elif last == "codex":
-            target = "claude"
-        else:
-            # Guess by file activity
-            c = find_recent_session(cwd)
-            x = find_recent_codex_session(cwd)
-            ct = c.stat().st_mtime if c else 0
-            xt = x.stat().st_mtime if x else 0
-            if ct >= xt and ct > 0:
-                target = "codex"
-            elif xt > 0:
-                target = "claude"
-            else:
-                target = "codex"  # default
+    sd = init_shared_dir(cwd)
+    if args.force:
+        tp = sd / "transcript.jsonl"
+        if tp.exists():
+            tp.unlink()
+            tp.touch()
 
-        print(f"💡 Detected {last or 'unknown'} was last active. Use 'baton {target}'.")
-        print(f"   Running 'baton {target}' for you...\n")
-        _launch_with_shared_session(target)
+    write_state(cwd, {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "last_active": datetime.now(timezone.utc).isoformat(),
+        "last_source": "none",
+        "message_count": 0,
+    })
+
+    print(f"✓ Initialized shared session at {sd}")
+    print(f"  Use 'baton claude' or 'baton codex' to start working.")
 
 
 def cmd_export(args):
@@ -363,10 +457,13 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  baton codex        Launch Codex with this dir's shared session
-  baton claude       Launch Claude with this dir's shared session
-  baton status       Show status
-  baton log          View recent messages
+  baton codex            Launch Codex (auto-sync, resume baton session)
+  baton codex resume     Pick from all Codex sessions in this dir
+  baton claude           Launch Claude (auto-sync, resume baton session)
+  baton claude resume    Pick from all Claude sessions in this dir
+  baton sessions         List all sessions in this directory
+  baton status           Show status
+  baton log              View recent messages
         """,
     )
     subparsers = parser.add_subparsers(dest="command", help="Commands")
@@ -376,20 +473,27 @@ Examples:
         "codex", help="Launch Codex with this directory's shared session",
     )
     p_codex.add_argument(
-        "resume", nargs="?", default=None,
-        help=argparse.SUPPRESS,  # hidden — handled by logic
+        "action", nargs="?", default=None,
+        help=argparse.SUPPRESS,
     )
-    p_codex.set_defaults(func=cmd_codex, resume_only=False)
+    p_codex.set_defaults(func=cmd_codex)
 
     # ── claude ──
     p_claude = subparsers.add_parser(
         "claude", help="Launch Claude with this directory's shared session",
     )
     p_claude.add_argument(
-        "resume", nargs="?", default=None,
+        "action", nargs="?", default=None,
         help=argparse.SUPPRESS,
     )
-    p_claude.set_defaults(func=cmd_claude, resume_only=False)
+    p_claude.set_defaults(func=cmd_claude)
+
+    # ── sessions ──
+    p_sessions = subparsers.add_parser(
+        "sessions", aliases=["ls", "list"],
+        help="List all sessions in this directory (both tools)",
+    )
+    p_sessions.set_defaults(func=cmd_sessions)
 
     # ── status ──
     p_status = subparsers.add_parser("status", help="Show shared session status")
@@ -404,17 +508,6 @@ Examples:
     p_init = subparsers.add_parser("init", help="Initialize shared session manually")
     p_init.add_argument("--force", "-f", action="store_true", help="Reinitialize (clears transcript)")
     p_init.set_defaults(func=cmd_init)
-
-    # ── switch (legacy) ──
-    p_switch = subparsers.add_parser(
-        "switch", aliases=["sw", "go"],
-        help="[legacy] Switch and launch",
-    )
-    p_switch.add_argument(
-        "target", nargs="?", default=None,
-        choices=["claude", "codex"],
-    )
-    p_switch.set_defaults(func=cmd_switch)
 
     # ── export (low-level) ──
     p_export = subparsers.add_parser("export", help="[low-level] Export session to transcript")
@@ -435,8 +528,12 @@ Examples:
 
     # Handle "baton codex resume" / "baton claude resume"
     if args.command in ("codex", "claude"):
-        if getattr(args, "resume", None) == "resume":
-            args.resume_only = True
+        action = getattr(args, "action", None)
+        if action == "resume":
+            args.pick_mode = True
+        elif action is not None:
+            # Could be a session ID
+            args.pick_mode = False  # Don't need picker if they specify ID directly
 
     args.func(args)
 
