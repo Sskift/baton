@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """Unified transcript format — the single source of truth for shared sessions."""
 
 import json

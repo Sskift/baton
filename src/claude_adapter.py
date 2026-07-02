@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """Claude Code session adapter — parse/export between Claude JSONL and unified format."""
 
 import json

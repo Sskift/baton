@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """Codex session adapter — parse/export between Codex rollout and unified format."""
 
 import json
@@ -27,6 +29,9 @@ def find_recent_codex_session(
     If session_id is given, search all date dirs for that session.
     Otherwise find the most recent rollout whose session_meta cwd matches.
     """
+    if not CODEX_SESSIONS_DIR.is_dir():
+        return None
+
     if session_id:
         # Search all date directories
         for year_dir in sorted(CODEX_SESSIONS_DIR.iterdir(), reverse=True):
@@ -387,6 +392,9 @@ def list_codex_sessions(cwd: Path) -> list[dict]:
                 return sessions
         except Exception:
             pass  # Fall through to file scanning
+
+    if not CODEX_SESSIONS_DIR.is_dir():
+        return sessions
 
     # Fallback: scan rollout files for matching cwd
     for year_dir in sorted(CODEX_SESSIONS_DIR.iterdir(), reverse=True):
