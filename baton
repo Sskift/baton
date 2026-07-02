@@ -2,18 +2,18 @@
 """baton — Claude Code ↔ Codex shared session relay.
 
 Usage:
-    baton codex              Launch Codex (auto-sync + resume baton session)
-    baton codex resume       Pick from all Codex sessions in this directory
-    baton claude             Launch Claude (auto-sync + resume baton session)
-    baton claude resume      Pick from all Claude sessions in this directory
-    baton sessions           List all sessions in this directory (both tools)
-    baton status             Show shared session status
-    baton log [--tail N]     View recent messages
+    baton cc / baton claude    Launch Claude (auto-sync + resume baton session)
+    baton cc resume            Pick from all Claude sessions in this directory
+    baton cx / baton codex     Launch Codex (auto-sync + resume baton session)
+    baton cx resume            Pick from all Codex sessions in this directory
+    baton sessions             List all sessions in this directory (both tools)
+    baton status               Show shared session status
+    baton log [--tail N]       View recent messages
 
   Low-level:
-    baton init               Initialize .shared-session/ manually
-    baton export --from X    Export from tool X
-    baton handoff --to X     Generate session for tool X
+    baton init                 Initialize .shared-session/ manually
+    baton export --from X      Export from tool X
+    baton handoff --to X       Generate session for tool X
 """
 
 import argparse
@@ -457,20 +457,21 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  baton codex            Launch Codex (auto-sync, resume baton session)
-  baton codex resume     Pick from all Codex sessions in this dir
-  baton claude           Launch Claude (auto-sync, resume baton session)
-  baton claude resume    Pick from all Claude sessions in this dir
-  baton sessions         List all sessions in this directory
-  baton status           Show status
-  baton log              View recent messages
+  baton cx / baton codex            Launch Codex (auto-sync, resume baton session)
+  baton cx resume / baton codex r   Pick from all Codex sessions in this dir
+  baton cc / baton claude           Launch Claude (auto-sync, resume baton session)
+  baton cc resume / baton claude r  Pick from all Claude sessions in this dir
+  baton sessions                    List all sessions in this directory
+  baton status                      Show status
+  baton log                         View recent messages
         """,
     )
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
     # ── codex ──
     p_codex = subparsers.add_parser(
-        "codex", help="Launch Codex with this directory's shared session",
+        "codex", aliases=["cx"],
+        help="Launch Codex with this directory's shared session",
     )
     p_codex.add_argument(
         "action", nargs="?", default=None,
@@ -480,7 +481,8 @@ Examples:
 
     # ── claude ──
     p_claude = subparsers.add_parser(
-        "claude", help="Launch Claude with this directory's shared session",
+        "claude", aliases=["cc"],
+        help="Launch Claude with this directory's shared session",
     )
     p_claude.add_argument(
         "action", nargs="?", default=None,
@@ -526,8 +528,8 @@ Examples:
         parser.print_help()
         sys.exit(0)
 
-    # Handle "baton codex resume" / "baton claude resume"
-    if args.command in ("codex", "claude"):
+    # Handle "baton codex resume" / "baton claude resume" (and aliases)
+    if args.command in ("codex", "cx", "claude", "cc"):
         action = getattr(args, "action", None)
         if action == "resume":
             args.pick_mode = True
