@@ -1,78 +1,108 @@
 # Baton 🏃
 
-**在 Claude Code 和 Codex 之间接力对话。**
+> 在 Claude Code 和 Codex 之间接力对话。同一目录下，`baton cc` 启动 Claude，`baton cx` 启动 Codex，上下文自动同步。
 
-同一个目录下，`baton codex` 直接启动 Codex，`baton claude` 直接启动 Claude。自动同步上下文。
-
-## 用法
+## 快速开始
 
 ```bash
+# 安装
+ln -s /path/to/baton/baton /usr/local/bin/baton
+
+# 在你的项目目录下
 cd ~/myproject
 
-# 直接启动（自动同步 + 恢复上次的 baton session）
-baton codex
-baton claude
+baton cc          # 启动 Claude Code
+# ...聊了半天...
 
-# 选择这个目录下的某个 session（包括手动创建的）
-baton codex resume
-baton claude resume
+baton cx          # 切到 Codex，对话自动同步过来
+# ...又聊了一阵...
 
-# 查看这个目录下所有 session（两个工具的）
-baton sessions
+baton cc          # 切回 Claude，Codex 里的对话也同步了
 ```
 
-## 它怎么工作的
+## 命令一览
 
-```
-baton codex        # 检测到上次在 Claude 里聊过 → 自动导出 → 生成 Codex session → 启动
-baton claude       # 检测到上次在 Codex 里聊过 → 自动导出 → 生成 Claude session → 启动
-```
+### 启动
 
-- 第一次自动创建 `.shared-session/` 锚点
-- 自动检测对方工具有没有新内容，有就同步
-- `baton codex resume` 列出这个目录下**所有** Codex session（不只是 baton 创建的），让你选
-- 选中的 session 会被记住，下次 `baton codex` 直接 resume 它
+| 命令 | 别名 | 说明 |
+|------|------|------|
+| `baton claude` | `baton cc` | 启动 Claude，自动同步 + 恢复上次的 baton session |
+| `baton codex` | `baton cx` | 启动 Codex，自动同步 + 恢复上次的 baton session |
 
-## 命令速查
+### 选择 Session
+
+| 命令 | 别名 | 说明 |
+|------|------|------|
+| `baton claude resume` | `baton cc resume` | 列出当前目录下**所有** Claude session，选一个恢复 |
+| `baton codex resume` | `baton cx resume` | 列出当前目录下**所有** Codex session，选一个恢复 |
+
+### 查看
+
+| 命令 | 别名 | 说明 |
+|------|------|------|
+| `baton sessions` | `baton ls` / `baton list` | 列出当前目录下两边的所有 session |
+| `baton status` | | 查看共享 session 状态（消息数、上次活跃工具） |
+| `baton log` | | 查看最近 20 条对话 |
+| `baton log --tail 5` | | 查看最近 5 条 |
+
+### 管理
 
 | 命令 | 说明 |
 |------|------|
-| `baton codex` | 启动 Codex（自动同步，恢复 baton session） |
-| `baton codex resume` | 选择这个目录下的任意 Codex session |
-| `baton claude` | 启动 Claude（自动同步，恢复 baton session） |
-| `baton claude resume` | 选择这个目录下的任意 Claude session |
-| `baton sessions` | 列出目录下所有 session（两边都有） |
-| `baton status` | 查看共享 session 状态 |
-| `baton log` | 查看最近对话 |
-| `baton init` | 手动初始化（通常不需要） |
+| `baton init` | 手动初始化 `.shared-session/`（通常不需要，`baton cc/cx` 会自动做） |
+| `baton init --force` | 重新初始化，清空 transcript |
 
-## 例子
+### 底层（一般不用）
 
-```bash
-# 开始一个新项目
-cd ~/myapp
-baton claude
-# → Claude 启动，新 session
+| 命令 | 说明 |
+|------|------|
+| `baton export --from claude` | 从 Claude 导出到 transcript |
+| `baton export --from codex` | 从 Codex 导出到 transcript |
+| `baton export --from claude -s <id>` | 导出指定 session |
+| `baton handoff --to claude` | 从 transcript 生成 Claude session |
+| `baton handoff --to codex` | 从 transcript 生成 Codex session |
 
-# 在 Claude 里聊了半天
-# 退出，切到 Codex
-baton codex
-# → 自动从 Claude 同步最新对话 → 生成 Codex session → 启动
-# → Codex 里能看到完整上下文
+## 它是怎么工作的
 
-# Codex 里又聊了一阵
-# 想换一个之前手动开的 Codex session
-baton codex resume
-# → 显示选择器，列出这个目录下所有 Codex session
-# → 选中后，下次 baton codex 直接 resume 这个
+Baton 是一个**格式转换器 + 启动器**，不是 session 管理器。
 
-# 切回 Claude
-baton claude
 ```
+你在 Claude 里聊了半天
+    │
+    ▼
+~/.claude/projects/-Users-foo-myproject/abc.jsonl  ← Claude 自己存的
+    │
+    │  baton cx 启动时：
+    │  1. 发现上次在 Claude 里聊过
+    │  2. 从上面那个文件导出对话
+    │  3. 转换成统一格式
+    │  4. 生成 Codex 格式的 session 文件
+    │
+    ▼
+~/myproject/.shared-session/
+├── transcript.jsonl   ← 统一格式（中间交换层）
+└── state.json         ← 元数据 + 各工具 session ID 的指针
+    │
+    │  5. 写入 Codex 原生格式
+    │
+    ▼
+~/.codex/sessions/2026/07/02/rollout-...-baton-xxx.jsonl  ← Codex 自己存的
+    │
+    │  6. codex resume baton-xxx
+    │
+    ▼
+Codex 启动，完整对话在那里
+```
+
+**关键点：**
+- Baton 不自己维护可恢复的 session — resume 靠各工具原生能力
+- `transcript.jsonl` 是唯一真相源，两边都从这里读写
+- 只找**指向当前目录**的 session（Claude 按 cwd 分目录，Codex 按 cwd 字段过滤）
+- 用 `os.execvp` 启动，没有多余进程
 
 ## Session 选择器
 
-`baton codex resume` / `baton claude resume` 会显示：
+`baton cc resume` / `baton cx resume` 显示当前目录下的所有 session：
 
 ```
 📋 Codex sessions in /Users/foo/myapp:
@@ -86,30 +116,23 @@ Select session (1-3, Enter=new, q=quit):
 ```
 
 - 🏃 = baton 创建的 session
-- ⭐ = 当前 baton 默认 session（`baton codex` 直接恢复的那个）
+- ⭐ = 当前默认（`baton cx` 直接恢复这个）
+- 选中后会成为新的默认，下次 `baton cx` 直接 resume 它
 
 ## 安装
 
 ```bash
+# 方式一：symlink
 ln -s /path/to/baton/baton /usr/local/bin/baton
-# 或
+
+# 方式二：PATH
 export PATH="/path/to/baton:$PATH"
 ```
 
-## 原理
+## 依赖
 
-```
-项目目录/
-└── .shared-session/
-    ├── transcript.jsonl   ← 统一格式对话历史
-    └── state.json         ← 上次活跃工具、baton session ID
-```
-
-每次 `baton codex` / `baton claude`：
-1. 读 `state.json` 看上次用的哪个工具
-2. 如果对方更新过，从对方最新 session 导出到 transcript
-3. 生成目标工具的 session 文件
-4. `os.execvp` 启动目标工具，替换 baton 进程
+- Python 3.10+（无第三方依赖）
+- Claude Code 和/或 Codex CLI
 
 ## 测试
 
@@ -117,3 +140,7 @@ export PATH="/path/to/baton:$PATH"
 cd baton
 python3 -m pytest tests/ -v
 ```
+
+## License
+
+MIT
