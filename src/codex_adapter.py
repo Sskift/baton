@@ -3,7 +3,6 @@ from __future__ import annotations
 """Codex session adapter — parse/export between Codex rollout and unified format."""
 
 import json
-import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,12 +12,36 @@ from .transcript import Message, ToolCall, ToolResult
 
 
 CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
-CODEX_STATE_DB = Path.home() / ".codex" / "state_5.sqlite"
 
 
 def _today_rollout_dir() -> Path:
     now = datetime.now()
     return CODEX_SESSIONS_DIR / now.strftime("%Y/%m/%d")
+
+
+def _read_session_meta(path: Path) -> dict:
+    """Read a rollout's session metadata without parsing the whole file."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            first_line = fh.readline()
+        obj = json.loads(first_line) if first_line else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if obj.get("type") != "session_meta":
+        return {}
+    payload = obj.get("payload", {})
+    return payload if isinstance(payload, dict) else {}
+
+
+def _iter_rollouts() -> list[Path]:
+    """Return rollout files newest-first, tolerating partially-created dirs."""
+    if not CODEX_SESSIONS_DIR.is_dir():
+        return []
+    return sorted(
+        CODEX_SESSIONS_DIR.glob("*/*/*/rollout-*.jsonl"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
 
 
 def find_recent_codex_session(
@@ -29,68 +52,17 @@ def find_recent_codex_session(
     If session_id is given, search all date dirs for that session.
     Otherwise find the most recent rollout whose session_meta cwd matches.
     """
-    if not CODEX_SESSIONS_DIR.is_dir():
-        return None
-
     if session_id:
-        # Search all date directories
-        for year_dir in sorted(CODEX_SESSIONS_DIR.iterdir(), reverse=True):
-            if not year_dir.is_dir():
-                continue
-            for month_dir in sorted(year_dir.iterdir(), reverse=True):
-                if not month_dir.is_dir():
-                    continue
-                for day_dir in sorted(month_dir.iterdir(), reverse=True):
-                    if not day_dir.is_dir():
-                        continue
-                    for f in day_dir.glob(f"rollout-*-{session_id}.jsonl"):
-                        return f
+        for path in _iter_rollouts():
+            meta = _read_session_meta(path)
+            if meta.get("session_id") == session_id and meta.get("cwd") == str(cwd.resolve()):
+                return path
         return None
 
-    # Find most recent by looking at today and recent days
     cwd_str = str(cwd.resolve())
-    candidates = []
-
-    for year_dir in sorted(CODEX_SESSIONS_DIR.iterdir(), reverse=True):
-        if not year_dir.is_dir() or not year_dir.name.isdigit():
-            continue
-        for month_dir in sorted(year_dir.iterdir(), reverse=True):
-            if not month_dir.is_dir():
-                continue
-            for day_dir in sorted(month_dir.iterdir(), reverse=True):
-                if not day_dir.is_dir():
-                    continue
-                for f in sorted(day_dir.glob("rollout-*.jsonl"), reverse=True):
-                    # Quick check: read first line for session_meta cwd
-                    try:
-                        with open(f, "r", encoding="utf-8") as fh:
-                            first_line = fh.readline()
-                            if first_line:
-                                meta = json.loads(first_line)
-                                meta_cwd = meta.get("payload", {}).get("cwd", "")
-                                if meta_cwd == cwd_str:
-                                    candidates.append((f.stat().st_mtime, f))
-                    except (json.JSONDecodeError, IOError):
-                        continue
-
-    if not candidates:
-        # Fallback: return most recent file regardless of cwd
-        for year_dir in sorted(CODEX_SESSIONS_DIR.iterdir(), reverse=True):
-            if not year_dir.is_dir() or not year_dir.name.isdigit():
-                continue
-            for month_dir in sorted(year_dir.iterdir(), reverse=True):
-                if not month_dir.is_dir():
-                    continue
-                for day_dir in sorted(month_dir.iterdir(), reverse=True):
-                    if not day_dir.is_dir():
-                        continue
-                    files = sorted(day_dir.glob("rollout-*.jsonl"), reverse=True)
-                    if files:
-                        return files[0]
-
-    if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        return candidates[0][1]
+    for path in _iter_rollouts():
+        if _read_session_meta(path).get("cwd") == cwd_str:
+            return path
 
     return None
 
@@ -104,6 +76,62 @@ def _extract_text_from_codex_content(content_items: list) -> str:
             if item_type in ("input_text", "output_text", "text"):
                 texts.append(item.get("text", ""))
     return "\n".join(t for t in texts if t)
+
+
+def _text_from_tool_output(output) -> str:
+    """Normalize legacy and current Codex tool outputs to transcript text."""
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        parts = []
+        for item in output:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            else:
+                parts.append(str(item))
+        return "\n".join(part for part in parts if part)
+    if output is None:
+        return ""
+    return str(output)
+
+
+def _parse_tool_input(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {"raw": value}
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    return {"value": value}
+
+
+def _append_tool_result(messages: list[Message], result: ToolResult, timestamp: str):
+    """Attach an output to the assistant call with the matching call ID."""
+    for message in reversed(messages):
+        if message.role != "assistant":
+            continue
+        for call in message.tool_calls:
+            if call.id == result.tool_call_id:
+                result.name = call.name
+                message.tool_results.append(result)
+                return
+
+    # Keep unmatched outputs rather than silently turning them into a user turn.
+    messages.append(Message(
+        role="assistant",
+        content="",
+        source="codex",
+        timestamp=timestamp,
+        tool_results=[result],
+    ))
 
 
 def parse_codex_session(session_path: Path) -> tuple[list[Message], str]:
@@ -129,12 +157,13 @@ def parse_codex_session(session_path: Path) -> tuple[list[Message], str]:
 
             if obj_type == "session_meta":
                 session_id = obj.get("payload", {}).get("session_id", "")
-                # Also add base_instructions as system message
+                # Keep this metadata in the transcript for inspection, but it
+                # is never replayed as another tool's system prompt.
                 base_instructions = obj.get("payload", {}).get("base_instructions", {})
                 if isinstance(base_instructions, dict) and base_instructions.get("text"):
                     messages.append(Message(
                         role="system",
-                        content=base_instructions["text"][:500],  # Truncate long system prompts
+                        content=base_instructions["text"],
                         source="codex",
                         timestamp=timestamp,
                     ))
@@ -147,8 +176,9 @@ def parse_codex_session(session_path: Path) -> tuple[list[Message], str]:
                     role = payload.get("role", "")
                     content_items = payload.get("content", [])
 
-                    if role == "developer":
-                        # System/developer instructions — skip
+                    if role in ("developer", "system"):
+                        # Tool-owned instructions must never become a prompt
+                        # in a session for the other tool.
                         continue
 
                     text = _extract_text_from_codex_content(content_items)
@@ -159,51 +189,45 @@ def parse_codex_session(session_path: Path) -> tuple[list[Message], str]:
                     if text.startswith("<environment_context>"):
                         continue
 
-                    mapped_role = "user" if role == "user" else "assistant"
+                    if role not in ("user", "assistant"):
+                        continue
                     messages.append(Message(
-                        role=mapped_role,
+                        role=role,
                         content=text,
                         source="codex",
                         timestamp=timestamp,
                     ))
 
-                elif payload_type == "function_call":
+                elif payload_type in ("function_call", "custom_tool_call"):
                     name = payload.get("name", "unknown")
-                    args_str = payload.get("arguments", "{}")
-                    try:
-                        args = json.loads(args_str) if isinstance(args_str, str) else args_str
-                    except json.JSONDecodeError:
-                        args = {"raw": args_str}
+                    args = _parse_tool_input(
+                        payload.get("arguments", payload.get("input", "{}"))
+                    )
+                    call_id = payload.get("call_id", payload.get("id", ""))
 
                     # Attach tool call to the last assistant message if it exists
                     # or create a new one
                     if messages and messages[-1].role == "assistant":
-                        messages[-1].tool_calls.append(ToolCall(name=name, input=args))
+                        messages[-1].tool_calls.append(
+                            ToolCall(name=name, input=args, id=call_id)
+                        )
                     else:
                         messages.append(Message(
                             role="assistant",
                             content="",
                             source="codex",
                             timestamp=timestamp,
-                            tool_calls=[ToolCall(name=name, input=args)],
+                            tool_calls=[ToolCall(name=name, input=args, id=call_id)],
                         ))
 
-                elif payload_type == "function_call_output":
-                    output = payload.get("output", "")
-                    if isinstance(output, str) and output:
-                        # Attach to last user message or create one
-                        if messages and messages[-1].role == "user":
-                            # Append to existing user message's tool results
-                            pass  # For simplicity, we don't track per-tool results
-                        # Create a user message with the output
-                        # (but skip very long outputs to keep transcript clean)
-                        if len(output) < 2000:
-                            messages.append(Message(
-                                role="user",
-                                content=f"[Tool output] {output[:500]}",
-                                source="codex",
-                                timestamp=timestamp,
-                            ))
+                elif payload_type in ("function_call_output", "custom_tool_call_output"):
+                    output = _text_from_tool_output(payload.get("output", ""))
+                    if output:
+                        _append_tool_result(messages, ToolResult(
+                            name="",
+                            output=output,
+                            tool_call_id=payload.get("call_id", ""),
+                        ), timestamp)
 
     return messages, session_id
 
@@ -229,18 +253,17 @@ def generate_codex_session(
 ) -> tuple[Path, str]:
     """Generate a Codex-compatible rollout jsonl from unified messages.
 
-    Writes to ~/.codex/sessions/YYYY/MM/DD/rollout-baton-*.jsonl
+    Writes to ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
     Returns (path, session_id).
     """
-    import time
-
     out_dir = _today_rollout_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    new_session_id = f"baton-{int(time.time())}"
+    # `codex resume <id>` recognizes UUID session IDs directly. Baton
+    # provenance is stored in `originator`, not in a custom ID format.
+    new_session_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
-    now_epoch = int(now.timestamp())
     cwd_str = str(cwd.resolve())
 
     output_path = out_dir / f"rollout-{now.strftime('%Y-%m-%dT%H-%M-%S')}-{new_session_id}.jsonl"
@@ -261,6 +284,8 @@ def generate_codex_session(
             "source": "cli",
             "thread_source": "user",
             "model_provider": "baton",
+            "history_mode": "legacy",
+            "context_window": {"limit": 256000},
             "base_instructions": {
                 "text": (
                     f"[Baton handoff] Imported from shared session at {cwd_str}. "
@@ -271,36 +296,9 @@ def generate_codex_session(
         },
     }, ensure_ascii=False))
 
-    # Task started event
-    lines.append(json.dumps({
-        "timestamp": now_iso,
-        "type": "event_msg",
-        "payload": {
-            "type": "task_started",
-            "turn_id": f"{new_session_id}-turn-0",
-            "started_at": now_epoch,
-            "model_context_window": 256000,
-            "collaboration_mode_kind": "default",
-        },
-    }, ensure_ascii=False))
-
-    # Turn context
-    lines.append(json.dumps({
-        "timestamp": now_iso,
-        "type": "turn_context",
-        "payload": {
-            "turn_id": f"{new_session_id}-turn-0",
-            "cwd": cwd_str,
-            "workspace_roots": [cwd_str],
-            "current_date": now.strftime("%Y-%m-%d"),
-            "timezone": "Asia/Shanghai",
-            "approval_policy": "never",
-            "sandbox_policy": {"type": "danger-full-access"},
-            "model": "baton-imported",
-        },
-    }, ensure_ascii=False))
-
-    # Add messages as response_items
+    # Add messages as response_items. Do not serialize a turn_context: the
+    # resumed Codex process must use the caller's current approval and sandbox
+    # settings, never settings inherited from a history file.
     for msg in messages:
         if msg.role == "system":
             continue
@@ -323,28 +321,57 @@ def generate_codex_session(
             },
         }, ensure_ascii=False))
 
-        # Tool calls (if any)
+        # Tool calls and their outputs are represented using the current
+        # `custom_tool_call` format. Historical calls are completed records;
+        # resuming the session will not execute them again.
+        generated_call_ids: list[tuple[ToolCall, str]] = []
         for tc in msg.tool_calls:
+            call_id = tc.id or f"baton-call-{uuid.uuid4().hex}"
+            generated_call_ids.append((tc, call_id))
             lines.append(json.dumps({
                 "timestamp": msg.timestamp or now_iso,
                 "type": "response_item",
                 "payload": {
-                    "type": "function_call",
-                    "id": f"baton-fc-{uuid.uuid4().hex[:12]}",
+                    "type": "custom_tool_call",
+                    "id": f"baton-fc-{uuid.uuid4().hex}",
+                    "status": "completed",
                     "name": tc.name,
-                    "arguments": json.dumps(tc.input, ensure_ascii=False),
-                    "call_id": f"baton-call-{uuid.uuid4().hex[:8]}",
+                    "input": json.dumps(tc.input, ensure_ascii=False),
+                    "call_id": call_id,
+                },
+            }, ensure_ascii=False))
+
+        ids_by_name = {call.name: call_id for call, call_id in generated_call_ids}
+        for result in msg.tool_results:
+            call_id = result.tool_call_id or ids_by_name.get(result.name, "")
+            if not call_id:
+                # Preserve unmatched output as an assistant message below
+                # rather than emitting an invalid tool-output record.
+                lines.append(json.dumps({
+                    "timestamp": msg.timestamp or now_iso,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": f"[Tool output] {result.output}",
+                        }],
+                    },
+                }, ensure_ascii=False))
+                continue
+            lines.append(json.dumps({
+                "timestamp": msg.timestamp or now_iso,
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": call_id,
+                    "output": [{"type": "output_text", "text": result.output}],
                 },
             }, ensure_ascii=False))
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-
-    # Try to register in state_5.sqlite
-    try:
-        _register_codex_thread(output_path, new_session_id, cwd_str, messages)
-    except Exception:
-        pass  # Non-fatal: session file still works without DB registration
 
     return output_path, new_session_id
 
@@ -354,139 +381,56 @@ def list_codex_sessions(cwd: Path) -> list[dict]:
 
     Returns list of dicts with: id, title, updated_at, is_baton, message_count.
     """
-    import sqlite3
-
     cwd_str = str(cwd.resolve())
-    sessions = []
+    sessions: list[dict] = []
 
-    # Try state_5.sqlite first (richest metadata)
-    if CODEX_STATE_DB.is_file():
-        try:
-            conn = sqlite3.connect(str(CODEX_STATE_DB))
-            rows = conn.execute("""
-                SELECT id, title, preview, updated_at, first_user_message, rollout_path
-                FROM threads
-                WHERE cwd = ? AND archived = 0
-                ORDER BY updated_at DESC
-                LIMIT 50
-            """, (cwd_str,)).fetchall()
-            conn.close()
-
-            for row in rows:
-                sid, title, preview, updated_at, first_msg, rollout = row
-                is_baton = sid.startswith("baton-") or (rollout and "baton-" in rollout)
-                display_title = title or first_msg or preview or sid
-                if display_title and len(display_title) > 80:
-                    display_title = display_title[:77] + "..."
-
-                sessions.append({
-                    "id": sid,
-                    "title": display_title,
-                    "updated_at": updated_at,
-                    "is_baton": is_baton,
-                    "message_count": 0,  # would need to parse rollout
-                    "path": rollout or "",
-                })
-
-            if sessions:
-                return sessions
-        except Exception:
-            pass  # Fall through to file scanning
-
-    if not CODEX_SESSIONS_DIR.is_dir():
-        return sessions
-
-    # Fallback: scan rollout files for matching cwd
-    for year_dir in sorted(CODEX_SESSIONS_DIR.iterdir(), reverse=True):
-        if not year_dir.is_dir() or not year_dir.name.isdigit():
+    # Rollouts are the stable, user-visible source of truth.  Codex's SQLite
+    # schema is intentionally private and changes across versions, so Baton
+    # neither writes to it nor relies on it for discovering its own sessions.
+    for path in _iter_rollouts():
+        meta = _read_session_meta(path)
+        if meta.get("cwd") != cwd_str:
             continue
-        for month_dir in sorted(year_dir.iterdir(), reverse=True):
-            if not month_dir.is_dir():
-                continue
-            for day_dir in sorted(month_dir.iterdir(), reverse=True):
-                if not day_dir.is_dir():
-                    continue
-                for f in sorted(day_dir.glob("rollout-*.jsonl"), reverse=True):
+
+        session_id = meta.get("session_id", path.stem)
+        originator = meta.get("originator", "")
+        message_count = 0
+        title = ""
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
                     try:
-                        with open(f, "r", encoding="utf-8") as fh:
-                            first_line = fh.readline()
-                            if not first_line:
-                                continue
-                            meta = json.loads(first_line)
-                            meta_cwd = meta.get("payload", {}).get("cwd", "")
-                            if meta_cwd != cwd_str:
-                                continue
-
-                            sid = meta.get("payload", {}).get("session_id", f.stem)
-                            is_baton = "baton-" in f.name
-                            updated_at = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc)
-
-                            # Count messages
-                            msg_count = 0
-                            fh.seek(0)
-                            for line in fh:
-                                try:
-                                    obj = json.loads(line)
-                                    if obj.get("type") == "response_item":
-                                        p = obj.get("payload", {})
-                                        if p.get("type") == "message" and p.get("role") in ("user", "assistant"):
-                                            msg_count += 1
-                                except json.JSONDecodeError:
-                                    continue
-
-                            sessions.append({
-                                "id": sid,
-                                "title": f"Session {sid[:12]}...",
-                                "updated_at": updated_at,
-                                "is_baton": is_baton,
-                                "message_count": msg_count,
-                                "path": str(f),
-                            })
-                    except (json.JSONDecodeError, IOError):
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
                         continue
+                    if obj.get("type") != "response_item":
+                        continue
+                    payload = obj.get("payload", {})
+                    if payload.get("type") != "message":
+                        continue
+                    role = payload.get("role")
+                    if role not in ("user", "assistant"):
+                        continue
+                    message_count += 1
+                    if not title and role == "user":
+                        title = _extract_text_from_codex_content(
+                            payload.get("content", [])
+                        )[:80]
+        except OSError:
+            continue
+
+        if not title:
+            title = f"Session {session_id[:12]}..."
+        sessions.append({
+            "id": session_id,
+            "title": title,
+            "updated_at": datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc),
+            "is_baton": (
+                session_id.startswith("baton-")
+                or originator.startswith("baton")
+            ),
+            "message_count": message_count,
+            "path": str(path),
+        })
 
     return sessions
-
-
-def _register_codex_thread(
-    rollout_path: Path,
-    session_id: str,
-    cwd: str,
-    messages: list[Message],
-):
-    """Insert a thread record into Codex's state_5.sqlite."""
-    import sqlite3
-
-    if not CODEX_STATE_DB.is_file():
-        return
-
-    # Get first user message as title
-    first_user_msg = ""
-    for msg in messages:
-        if msg.role == "user":
-            first_user_msg = msg.content[:100]
-            break
-
-    now = datetime.now(timezone.utc).isoformat()
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-
-    conn = sqlite3.connect(str(CODEX_STATE_DB))
-    try:
-        conn.execute("""
-            INSERT OR IGNORE INTO threads (
-                id, rollout_path, created_at, updated_at, source,
-                model_provider, cwd, title, model, first_user_message,
-                preview, created_at_ms, updated_at_ms, recency_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            session_id,
-            str(rollout_path),
-            now, now, "baton",
-            "baton", cwd, f"[baton] {first_user_msg[:50]}",
-            "baton-imported", first_user_msg,
-            first_user_msg[:200],
-            now_ms, now_ms, now_ms,
-        ))
-        conn.commit()
-    finally:
-        conn.close()

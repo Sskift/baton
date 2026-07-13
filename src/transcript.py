@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
 
 
 SHARED_DIR_NAME = ".shared-session"
@@ -19,12 +19,14 @@ TRANSCRIPT_FILE = "transcript.jsonl"
 class ToolCall:
     name: str
     input: dict = field(default_factory=dict)
+    id: str = ""
 
 
 @dataclass
 class ToolResult:
     name: str
     output: str = ""
+    tool_call_id: str = ""
 
 
 @dataclass
@@ -110,6 +112,31 @@ def append_messages(workdir: Path, messages: list[Message]):
             f.write(json.dumps(msg.to_dict(), ensure_ascii=False) + "\n")
 
 
+def replace_messages(workdir: Path, messages: list[Message]):
+    """Atomically replace the shared transcript with ``messages``.
+
+    A handoff must never leave a partially-written transcript if the process is
+    interrupted.  The temporary file lives next to the transcript so replacing
+    it is atomic on the local filesystem.
+    """
+    tp = transcript_path(workdir)
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=tp.parent, prefix=".transcript-", delete=False
+    ) as f:
+        tmp_path = Path(f.name)
+        try:
+            for msg in messages:
+                f.write(json.dumps(msg.to_dict(), ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    os.replace(tmp_path, tp)
+
+
 def read_messages(workdir: Path) -> list[Message]:
     """Read all messages from transcript.jsonl."""
     tp = transcript_path(workdir)
@@ -123,7 +150,9 @@ def read_messages(workdir: Path) -> list[Message]:
                 continue
             try:
                 messages.append(Message.from_dict(json.loads(line)))
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, KeyError, TypeError):
+                # A malformed line should not make the rest of a recoverable
+                # session unavailable.
                 continue
     return messages
 
@@ -142,5 +171,7 @@ def message_count(workdir: Path) -> int:
 
 def tail_messages(workdir: Path, n: int = 10) -> list[Message]:
     """Read the last n messages."""
+    if n <= 0:
+        return []
     all_msgs = read_messages(workdir)
     return all_msgs[-n:] if n < len(all_msgs) else all_msgs

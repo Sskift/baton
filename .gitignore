@@ -1,4 +1,8 @@
 *.pyc
 __pycache__/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
 .shared-session/
 .DS_Store

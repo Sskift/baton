@@ -3,8 +3,6 @@ from __future__ import annotations
 """Claude Code session adapter — parse/export between Claude JSONL and unified format."""
 
 import json
-import os
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -72,18 +70,6 @@ def _extract_text_from_claude_content(content) -> str:
     return ""
 
 
-def _extract_tool_calls_from_claude(content: list) -> list[ToolCall]:
-    """Extract tool_use blocks from assistant message content."""
-    calls = []
-    for block in content:
-        if isinstance(block, dict) and block.get("type") == "tool_use":
-            calls.append(ToolCall(
-                name=block.get("name", "unknown"),
-                input=block.get("input", {}),
-            ))
-    return calls
-
-
 def _is_meta_user_message(obj: dict) -> bool:
     """Check if a user-type message is a meta/system message to skip."""
     if obj.get("isMeta"):
@@ -133,16 +119,35 @@ def parse_claude_session(session_path: Path) -> tuple[list[Message], str]:
                         for b in content
                     )
                     if has_tool_result:
-                        # Tool results: extract as tool_results on the previous
-                        # assistant message, but for simplicity we create a
-                        # user message with the tool result content
-                        text = _extract_text_from_claude_content(content)
-                        if text:
+                        results = []
+                        for block in content:
+                            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                                continue
+                            text = _extract_text_from_claude_content([block])
+                            results.append(ToolResult(
+                                name="",
+                                output=text,
+                                tool_call_id=block.get("tool_use_id", ""),
+                            ))
+
+                        # A Claude tool result belongs to the assistant turn
+                        # immediately before it. Keeping that relationship is
+                        # necessary for a later handoff to reconstruct history.
+                        if results and messages and messages[-1].role == "assistant":
+                            previous = messages[-1]
+                            for result in results:
+                                for call in previous.tool_calls:
+                                    if call.id == result.tool_call_id:
+                                        result.name = call.name
+                                        break
+                                previous.tool_results.append(result)
+                        elif results:
                             messages.append(Message(
-                                role="user",
-                                content=text,
+                                role="assistant",
+                                content="",
                                 source="claude",
                                 timestamp=obj.get("timestamp", ""),
+                                tool_results=results,
                             ))
                         continue
 
@@ -172,6 +177,7 @@ def parse_claude_session(session_path: Path) -> tuple[list[Message], str]:
                             tool_calls.append(ToolCall(
                                 name=block.get("name", "unknown"),
                                 input=block.get("input", {}),
+                                id=block.get("id", ""),
                             ))
 
                 text = "\n".join(t for t in text_parts if t)
@@ -212,16 +218,17 @@ def generate_claude_session(
     Returns (path, session_id).
     """
     import uuid
-    import time
 
     proj_dir = claude_project_dir(cwd)
     proj_dir.mkdir(parents=True, exist_ok=True)
 
-    new_session_id = f"baton-{int(time.time())}"
+    # Native CLIs treat UUIDs as direct session IDs.  Keep Baton provenance in
+    # the handoff record instead of inventing a non-native ID format.
+    new_session_id = str(uuid.uuid4())
     output_path = proj_dir / f"{new_session_id}.jsonl"
 
     now = datetime.now(timezone.utc).isoformat()
-    version = "2.1.197"  # baton-generated
+    version = "baton"
     cwd_str = str(cwd.resolve())
 
     lines = []
@@ -230,11 +237,6 @@ def generate_claude_session(
     # Initial meta lines
     lines.append(json.dumps({
         "type": "mode", "mode": "normal",
-        "sessionId": new_session_id,
-    }, ensure_ascii=False))
-
-    lines.append(json.dumps({
-        "type": "permission-mode", "permissionMode": "bypassPermissions",
         "sessionId": new_session_id,
     }, ensure_ascii=False))
 
@@ -262,6 +264,7 @@ def generate_claude_session(
     # Add conversation messages
     for msg in messages:
         msg_uuid = str(uuid.uuid4())
+        generated_calls: list[tuple[ToolCall, str]] = []
 
         if msg.role == "user":
             entry = {
@@ -283,9 +286,11 @@ def generate_claude_session(
             if msg.content:
                 content.append({"type": "text", "text": msg.content})
             for tc in msg.tool_calls:
+                tool_call_id = tc.id or f"baton-{tc.name}-{uuid.uuid4().hex[:8]}"
+                generated_calls.append((tc, tool_call_id))
                 content.append({
                     "type": "tool_use",
-                    "id": f"baton-{tc.name}-{uuid.uuid4().hex[:8]}",
+                    "id": tool_call_id,
                     "name": tc.name,
                     "input": tc.input,
                 })
@@ -317,6 +322,37 @@ def generate_claude_session(
 
         lines.append(json.dumps(entry, ensure_ascii=False))
         parent_uuid = msg_uuid
+
+        if msg.role == "assistant" and msg.tool_results:
+            tool_ids_by_name = {call.name: call_id for call, call_id in generated_calls}
+            result_content = []
+            for result in msg.tool_results:
+                tool_use_id = result.tool_call_id or tool_ids_by_name.get(result.name, "")
+                if not tool_use_id:
+                    # Claude requires an ID for tool_result. An unmatched
+                    # result is still preserved as text rather than discarded.
+                    tool_use_id = f"baton-result-{uuid.uuid4().hex[:8]}"
+                result_content.append({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id,
+                    "content": result.output,
+                })
+
+            result_uuid = str(uuid.uuid4())
+            lines.append(json.dumps({
+                "type": "user",
+                "message": {"role": "user", "content": result_content},
+                "uuid": result_uuid,
+                "parentUuid": parent_uuid,
+                "timestamp": msg.timestamp or now,
+                "userType": "external",
+                "entrypoint": "cli",
+                "cwd": cwd_str,
+                "sessionId": new_session_id,
+                "version": version,
+                "gitBranch": "HEAD",
+            }, ensure_ascii=False))
+            parent_uuid = result_uuid
 
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -357,6 +393,8 @@ def list_claude_sessions(cwd: Path) -> list[dict]:
                                 content = msg.get("content", "")
                                 if isinstance(content, str):
                                     title = content[:60]
+                                    if content.startswith("[Baton handoff]"):
+                                        is_baton = True
                                 elif isinstance(content, list):
                                     for block in content:
                                         if isinstance(block, dict) and block.get("type") == "text":
